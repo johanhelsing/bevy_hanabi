@@ -14,12 +14,18 @@ use bevy::{
     gilrs::GilrsPlugin,
     log::LogPlugin,
     prelude::*,
-    render::{pipelined_rendering::PipelinedRenderingPlugin, render_resource::TextureFormat},
+    render::{
+        pipelined_rendering::PipelinedRenderingPlugin,
+        render_resource::{CachedComputePipelineId, TextureFormat},
+        renderer::RenderGraph,
+        RenderApp,
+    },
     time::TimeUpdateStrategy,
     window::ExitCondition,
     winit::WinitPlugin,
 };
 
+use super::{simulate, EffectsMeta};
 use crate::{
     Attribute, BookkeepingProbePlugin, BookkeepingSample, BookkeepingSamples, EffectAsset,
     EffectParent, EmitSpawnEventModifier, EventEmitCondition, ExprWriter, HanabiPlugin,
@@ -56,6 +62,60 @@ struct Setup {
     retired: u32,
     /// Frame times in seconds, cycled through.
     frame_secs: &'static [f64],
+    /// A pipeline every effect shares, not ready for the first frames of the
+    /// measured pairs, as when it is still compiling on a busy machine.
+    compiling: Option<Compiling>,
+}
+
+/// A shared pipeline held back from the simulation for some frames.
+#[derive(Debug, Clone, Copy)]
+struct Compiling {
+    pipeline: SharedPipeline,
+    frames: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SharedPipeline {
+    /// The indirect pass, which swaps every effect's alive list.
+    Indirect,
+    /// The prefix sum pass between the indirect and update passes.
+    PrefixSum,
+}
+
+/// Render world: the pipeline [`simulate`] finds not ready for `frames` more
+/// frames, and its id while hidden.
+#[derive(Resource, Default)]
+struct HiddenPipeline {
+    compiling: Option<Compiling>,
+    id: Option<CachedComputePipelineId>,
+}
+
+fn hidden_pipeline_id(
+    pipeline: SharedPipeline,
+    effects_meta: &mut EffectsMeta,
+) -> &mut CachedComputePipelineId {
+    match pipeline {
+        SharedPipeline::Indirect => &mut effects_meta.active_indirect_pipeline_id,
+        SharedPipeline::PrefixSum => &mut effects_meta.prefix_sum_pipeline_id,
+    }
+}
+
+/// Swap the pipeline's id for one that is never ready, just for
+/// [`simulate`].
+fn hide_pipeline(mut hidden: ResMut<HiddenPipeline>, mut effects_meta: ResMut<EffectsMeta>) {
+    let Some(compiling) = hidden.compiling.filter(|c| c.frames > 0) else {
+        return;
+    };
+    let id = hidden_pipeline_id(compiling.pipeline, &mut effects_meta);
+    hidden.id = Some(std::mem::replace(id, CachedComputePipelineId::INVALID));
+}
+
+fn restore_pipeline(mut hidden: ResMut<HiddenPipeline>, mut effects_meta: ResMut<EffectsMeta>) {
+    let (Some(id), Some(compiling)) = (hidden.id.take(), hidden.compiling.as_mut()) else {
+        return;
+    };
+    *hidden_pipeline_id(compiling.pipeline, &mut effects_meta) = id;
+    compiling.frames -= 1;
 }
 
 fn head_effect(setup: Setup) -> EffectAsset {
@@ -160,6 +220,15 @@ fn headless_app() -> App {
             .disable::<PipelinedRenderingPlugin>(),
     )
     .add_plugins((HanabiPlugin, BookkeepingProbePlugin::default()));
+    app.sub_app_mut(RenderApp)
+        .init_resource::<HiddenPipeline>()
+        .add_systems(
+            RenderGraph,
+            (
+                hide_pipeline.before(simulate),
+                restore_pipeline.after(simulate),
+            ),
+        );
 
     while app.plugins_state() == PluginsState::Adding {
         bevy::tasks::tick_global_task_pools_on_main_thread();
@@ -236,6 +305,10 @@ fn run(setup: Setup, frames: u32) -> Run {
         );
     }
 
+    app.sub_app_mut(RenderApp)
+        .world_mut()
+        .resource_mut::<HiddenPipeline>()
+        .compiling = setup.compiling;
     for _ in 0..10 {
         app.update();
     }
@@ -309,6 +382,7 @@ const TRAILS: Setup = Setup {
     head_capacity: None,
     retired: 0,
     frame_secs: &[1. / 60.],
+    compiling: None,
 };
 
 /// Run `setup` for ten seconds and check it.
@@ -395,6 +469,34 @@ fn two_trails_of_their_own_assets_hold_steady() {
         own_assets: true,
         head_capacity: Some(2048),
         body_capacity: 32768,
+        ..TRAILS
+    });
+}
+
+/// The indirect pass's pipeline compiles after the effects' own, as it may
+/// on a busy machine: no pass runs until it is ready, so none of them runs
+/// on lists another pass has not kept up.
+#[test]
+fn trails_keep_every_slot_while_the_indirect_pipeline_compiles() {
+    check(Setup {
+        compiling: Some(Compiling {
+            pipeline: SharedPipeline::Indirect,
+            frames: 30,
+        }),
+        ..TRAILS
+    });
+}
+
+/// The same for the prefix sum's pipeline, between the indirect pass, which
+/// swaps each effect's alive list, and the update pass, which writes the new
+/// one.
+#[test]
+fn trails_keep_every_slot_while_the_prefix_sum_pipeline_compiles() {
+    check(Setup {
+        compiling: Some(Compiling {
+            pipeline: SharedPipeline::PrefixSum,
+            frames: 30,
+        }),
         ..TRAILS
     });
 }

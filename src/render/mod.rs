@@ -7306,6 +7306,32 @@ fn simulate(
         return;
     };
 
+    // The passes below run all or none. The indirect pass swaps every
+    // effect's alive list and only the update pass writes the new one, so a
+    // frame that stops between them leaves each effect to read a list nobody
+    // wrote, and slots are lost or listed twice for the rest of its life. So
+    // wait here for what the passes every effect shares need: their pipelines
+    // may still be compiling after the effects' own, on a busy machine.
+    let indirect_child_info_bind_group = if event_cache.child_infos().is_empty() {
+        None
+    } else {
+        let Some(bind_group) = event_cache.indirect_child_info_buffer_bind_group() else {
+            error!("Missing child_info_buffer@3 bind group for the vfx_indirect pass.");
+            return;
+        };
+        Some(bind_group)
+    };
+    if pipeline_cache
+        .get_compute_pipeline(effects_meta.active_indirect_pipeline_id)
+        .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(effects_meta.prefix_sum_pipeline_id)
+            .is_none()
+    {
+        trace!("WARN - Indirect or prefix sum pipeline not ready, can't simulate this frame.");
+        return;
+    }
+
     // Compute init pass
     {
         trace!("init: loop over effect batches...");
@@ -7478,19 +7504,8 @@ fn simulate(
         // Dispatch indirect dispatch compute job
         trace!("record commands for indirect dispatch pipeline...");
 
-        let has_gpu_spawn_events = !event_cache.child_infos().is_empty();
-        if has_gpu_spawn_events {
-            if let Some(indirect_child_info_buffer_bind_group) =
-                event_cache.indirect_child_info_buffer_bind_group()
-            {
-                assert!(has_gpu_spawn_events);
-                compute_pass.set_bind_group(3, indirect_child_info_buffer_bind_group, &[]);
-            } else {
-                error!("Missing child_info_buffer@3 bind group for the vfx_indirect pass.");
-                compute_pass.insert_debug_marker("ERROR:MissingIndirectBindGroup3");
-                // FIXME - Bevy doesn't allow returning custom errors here...
-                return;
-            }
+        if let Some(bind_group) = indirect_child_info_bind_group {
+            compute_pass.set_bind_group(3, bind_group, &[]);
         }
 
         if compute_pass
