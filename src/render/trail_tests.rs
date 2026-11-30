@@ -63,12 +63,13 @@ struct Setup {
     /// Frame times in seconds, cycled through.
     frame_secs: &'static [f64],
     /// A pipeline every effect shares, held back from [`simulate`] from the
-    /// measured frame [`HOLD_FROM`] on, when particles are alive.
+    /// measured frame [`HOLD_FROM`] on, when particles are alive. Such a run
+    /// waits for its pipelines to compile before its measured frames.
     compiling: Option<Compiling>,
 }
 
 /// The measured frame from which [`Setup::compiling`] holds a pipeline back:
-/// two seconds in, well after the effects' own pipelines compiled.
+/// two seconds into effects that are running.
 const HOLD_FROM: u32 = 120;
 
 /// A shared pipeline held back from the simulation for some frames.
@@ -148,8 +149,9 @@ fn restore_pipeline(
 
 /// Update until no pipeline has compiled for a few frames, so a test counts
 /// its frames from when its effects run: on a busy machine their shaders
-/// take many frames to compile. Only for a test that measures from its
-/// effects' start: the others run on while shaders compile, as a game does.
+/// take many frames to compile. Only for a test that needs its effects
+/// running at a given frame: the others run on while shaders compile, as a
+/// game does.
 fn settle(app: &mut App) {
     let start = Instant::now();
     let mut idle_frames = 0;
@@ -369,6 +371,9 @@ fn run(setup: Setup, frames: u32) -> Run {
     }
     for entity in retired {
         app.world_mut().despawn(entity);
+    }
+    if setup.compiling.is_some() {
+        settle(&mut app);
     }
 
     for frame in 0..frames {
