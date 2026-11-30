@@ -2615,6 +2615,21 @@ pub(crate) fn start_stop_gpu_debug_capture(
     }
 }
 
+/// Whether the pipelines of the passes every effect shares are ready: the
+/// indirect pass's active variant and both it switches between, and the
+/// prefix sum. [`simulate`] runs no pass without them, and no effect is
+/// ready without them.
+fn shared_pipelines_ready(pipeline_cache: &PipelineCache, effects_meta: &EffectsMeta) -> bool {
+    effects_meta
+        .indirect_pipeline_ids
+        .iter()
+        .chain([
+            &effects_meta.active_indirect_pipeline_id,
+            &effects_meta.prefix_sum_pipeline_id,
+        ])
+        .all(|id| pipeline_cache.get_compute_pipeline(*id).is_some())
+}
+
 /// Write the ready state of all render world effects back into their source
 /// effect in the main world.
 ///
@@ -2628,11 +2643,7 @@ pub(crate) fn report_ready_state(
     pipeline_cache: Res<PipelineCache>,
     effects_meta: Res<EffectsMeta>,
 ) {
-    let shared_ready = effects_meta
-        .indirect_pipeline_ids
-        .iter()
-        .chain([&effects_meta.prefix_sum_pipeline_id])
-        .all(|id| pipeline_cache.get_compute_pipeline(*id).is_some());
+    let shared_ready = shared_pipelines_ready(&pipeline_cache, &effects_meta);
     let mut q_effects = main_world.query::<(RenderEntity, &mut CompiledParticleEffect)>();
     for (render_entity, mut compiled_particle_effect) in q_effects.iter_mut(&mut main_world) {
         if let Ok(cached_ready_state) = q_ready_state.get(render_entity) {
@@ -7333,13 +7344,7 @@ fn simulate(
         };
         Some(bind_group)
     };
-    if pipeline_cache
-        .get_compute_pipeline(effects_meta.active_indirect_pipeline_id)
-        .is_none()
-        || pipeline_cache
-            .get_compute_pipeline(effects_meta.prefix_sum_pipeline_id)
-            .is_none()
-    {
+    if !shared_pipelines_ready(&pipeline_cache, &effects_meta) {
         trace!("WARN - Indirect or prefix sum pipeline not ready, can't simulate this frame.");
         return;
     }

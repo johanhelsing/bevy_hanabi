@@ -148,7 +148,8 @@ fn restore_pipeline(
 
 /// Update until no pipeline has compiled for a few frames, so a test counts
 /// its frames from when its effects run: on a busy machine their shaders
-/// take many frames to compile.
+/// take many frames to compile. Only for a test that measures from its
+/// effects' start: the others run on while shaders compile, as a game does.
 fn settle(app: &mut App) {
     let start = Instant::now();
     let mut idle_frames = 0;
@@ -335,7 +336,6 @@ fn run(setup: Setup, frames: u32) -> Run {
     for _ in 0..10 {
         app.update();
     }
-    settle(&mut app);
     let world = app.world_mut();
     let mut assets = world.resource_mut::<Assets<EffectAsset>>();
     let shared = (
@@ -367,7 +367,6 @@ fn run(setup: Setup, frames: u32) -> Run {
     for _ in 0..10 {
         app.update();
     }
-    settle(&mut app);
     for entity in retired {
         app.world_mut().despawn(entity);
     }
