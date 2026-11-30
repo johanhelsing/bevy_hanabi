@@ -2617,14 +2617,26 @@ pub(crate) fn start_stop_gpu_debug_capture(
 
 /// Write the ready state of all render world effects back into their source
 /// effect in the main world.
+///
+/// An effect is ready once its own pipelines are and those of the passes
+/// every effect shares, without which [`simulate`] runs no pass at all: its
+/// spawner ticks only then, so a burst is not spent on a frame that
+/// simulates nothing.
 pub(crate) fn report_ready_state(
     mut main_world: ResMut<MainWorld>,
     q_ready_state: Query<&CachedReadyState>,
+    pipeline_cache: Res<PipelineCache>,
+    effects_meta: Res<EffectsMeta>,
 ) {
+    let shared_ready = effects_meta
+        .indirect_pipeline_ids
+        .iter()
+        .chain([&effects_meta.prefix_sum_pipeline_id])
+        .all(|id| pipeline_cache.get_compute_pipeline(*id).is_some());
     let mut q_effects = main_world.query::<(RenderEntity, &mut CompiledParticleEffect)>();
     for (render_entity, mut compiled_particle_effect) in q_effects.iter_mut(&mut main_world) {
         if let Ok(cached_ready_state) = q_ready_state.get(render_entity) {
-            compiled_particle_effect.is_ready = cached_ready_state.is_ready();
+            compiled_particle_effect.is_ready = shared_ready && cached_ready_state.is_ready();
         }
     }
 }

@@ -6,7 +6,7 @@
 //! alive and dead lists and counts the slots lost or listed twice. Each lost
 //! slot is one the effect never spawns into again.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy::{
     app::PluginsState,
@@ -16,16 +16,16 @@ use bevy::{
     prelude::*,
     render::{
         pipelined_rendering::PipelinedRenderingPlugin,
-        render_resource::{CachedComputePipelineId, TextureFormat},
+        render_resource::{CachedComputePipelineId, PipelineCache, TextureFormat},
         renderer::RenderGraph,
-        RenderApp,
+        ExtractSchedule, RenderApp,
     },
     time::TimeUpdateStrategy,
     window::ExitCondition,
     winit::WinitPlugin,
 };
 
-use super::{simulate, EffectsMeta};
+use super::{report_ready_state, simulate, EffectsMeta};
 use crate::{
     Attribute, BookkeepingProbePlugin, BookkeepingSample, BookkeepingSamples, EffectAsset,
     EffectParent, EmitSpawnEventModifier, EventEmitCondition, ExprWriter, HanabiPlugin,
@@ -62,16 +62,24 @@ struct Setup {
     retired: u32,
     /// Frame times in seconds, cycled through.
     frame_secs: &'static [f64],
-    /// A pipeline every effect shares, not ready for the first frames of the
-    /// measured pairs, as when it is still compiling on a busy machine.
+    /// A pipeline every effect shares, held back from [`simulate`] from the
+    /// measured frame [`HOLD_FROM`] on, when particles are alive.
     compiling: Option<Compiling>,
 }
+
+/// The measured frame from which [`Setup::compiling`] holds a pipeline back:
+/// two seconds in, well after the effects' own pipelines compiled.
+const HOLD_FROM: u32 = 120;
 
 /// A shared pipeline held back from the simulation for some frames.
 #[derive(Debug, Clone, Copy)]
 struct Compiling {
     pipeline: SharedPipeline,
     frames: u32,
+    /// Whether the effects' ready state finds it not ready too, as it does a
+    /// pipeline still compiling. If not, only [`simulate`] does: a frame
+    /// that cannot run every pass, with particles alive.
+    seen_by_ready_state: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -82,8 +90,8 @@ enum SharedPipeline {
     PrefixSum,
 }
 
-/// Render world: the pipeline [`simulate`] finds not ready for `frames` more
-/// frames, and its id while hidden.
+/// Render world: the pipeline found not ready for `frames` more frames once
+/// no other pipeline is compiling, and its id while hidden.
 #[derive(Resource, Default)]
 struct HiddenPipeline {
     compiling: Option<Compiling>,
@@ -100,22 +108,62 @@ fn hidden_pipeline_id(
     }
 }
 
-/// Swap the pipeline's id for one that is never ready, just for
-/// [`simulate`].
+/// Swap the pipeline's id for one that is never ready, for the effects'
+/// ready state or the frame's [`simulate`].
 fn hide_pipeline(mut hidden: ResMut<HiddenPipeline>, mut effects_meta: ResMut<EffectsMeta>) {
     let Some(compiling) = hidden.compiling.filter(|c| c.frames > 0) else {
         return;
     };
+    if hidden.id.is_some() {
+        return;
+    }
     let id = hidden_pipeline_id(compiling.pipeline, &mut effects_meta);
     hidden.id = Some(std::mem::replace(id, CachedComputePipelineId::INVALID));
 }
 
-fn restore_pipeline(mut hidden: ResMut<HiddenPipeline>, mut effects_meta: ResMut<EffectsMeta>) {
+/// Give the pipeline its id back, as hanabi's prepare systems must see it: an
+/// invalid one is queued again.
+fn put_back_pipeline(mut hidden: ResMut<HiddenPipeline>, mut effects_meta: ResMut<EffectsMeta>) {
+    let (Some(id), Some(compiling)) = (hidden.id.take(), hidden.compiling) else {
+        return;
+    };
+    *hidden_pipeline_id(compiling.pipeline, &mut effects_meta) = id;
+}
+
+/// Give the pipeline its id back once the frame's [`simulate`] has run, and
+/// count the frame.
+fn restore_pipeline(
+    mut hidden: ResMut<HiddenPipeline>,
+    mut effects_meta: ResMut<EffectsMeta>,
+    pipeline_cache: Res<PipelineCache>,
+) {
     let (Some(id), Some(compiling)) = (hidden.id.take(), hidden.compiling.as_mut()) else {
         return;
     };
     *hidden_pipeline_id(compiling.pipeline, &mut effects_meta) = id;
-    compiling.frames -= 1;
+    if pipeline_cache.waiting_pipelines().next().is_none() {
+        compiling.frames -= 1;
+    }
+}
+
+/// Update until no pipeline has compiled for a few frames, so a test counts
+/// its frames from when its effects run: on a busy machine their shaders
+/// take many frames to compile.
+fn settle(app: &mut App) {
+    let start = Instant::now();
+    let mut idle_frames = 0;
+    while idle_frames < 3 {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "pipelines still compiling after two minutes"
+        );
+        app.update();
+        let pipeline_cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        idle_frames = match pipeline_cache.waiting_pipelines().next() {
+            Some(_) => 0,
+            None => idle_frames + 1,
+        };
+    }
 }
 
 fn head_effect(setup: Setup) -> EffectAsset {
@@ -223,6 +271,16 @@ fn headless_app() -> App {
     app.sub_app_mut(RenderApp)
         .init_resource::<HiddenPipeline>()
         .add_systems(
+            ExtractSchedule,
+            (
+                hide_pipeline.before(report_ready_state),
+                put_back_pipeline.after(report_ready_state),
+            )
+                .run_if(|hidden: Res<HiddenPipeline>| {
+                    hidden.compiling.is_some_and(|c| c.seen_by_ready_state)
+                }),
+        )
+        .add_systems(
             RenderGraph,
             (
                 hide_pipeline.before(simulate),
@@ -277,6 +335,7 @@ fn run(setup: Setup, frames: u32) -> Run {
     for _ in 0..10 {
         app.update();
     }
+    settle(&mut app);
     let world = app.world_mut();
     let mut assets = world.resource_mut::<Assets<EffectAsset>>();
     let shared = (
@@ -305,18 +364,21 @@ fn run(setup: Setup, frames: u32) -> Run {
         );
     }
 
-    app.sub_app_mut(RenderApp)
-        .world_mut()
-        .resource_mut::<HiddenPipeline>()
-        .compiling = setup.compiling;
     for _ in 0..10 {
         app.update();
     }
+    settle(&mut app);
     for entity in retired {
         app.world_mut().despawn(entity);
     }
 
     for frame in 0..frames {
+        if frame == HOLD_FROM {
+            app.sub_app_mut(RenderApp)
+                .world_mut()
+                .resource_mut::<HiddenPipeline>()
+                .compiling = setup.compiling;
+        }
         let secs = setup.frame_secs[frame as usize % setup.frame_secs.len()];
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
             secs,
@@ -473,29 +535,31 @@ fn two_trails_of_their_own_assets_hold_steady() {
     });
 }
 
-/// The indirect pass's pipeline compiles after the effects' own, as it may
-/// on a busy machine: no pass runs until it is ready, so none of them runs
-/// on lists another pass has not kept up.
+/// A frame whose indirect pipeline is not ready runs no pass, not the init
+/// pass alone: a trail would spawn twice from one frame's events.
 #[test]
-fn trails_keep_every_slot_while_the_indirect_pipeline_compiles() {
+fn trails_keep_every_slot_while_the_indirect_pipeline_is_not_ready() {
     check(Setup {
         compiling: Some(Compiling {
             pipeline: SharedPipeline::Indirect,
             frames: 30,
+            seen_by_ready_state: false,
         }),
         ..TRAILS
     });
 }
 
-/// The same for the prefix sum's pipeline, between the indirect pass, which
-/// swaps each effect's alive list, and the update pass, which writes the new
-/// one.
+/// A frame whose prefix sum pipeline is not ready runs no pass. It sits
+/// between the indirect pass, which swaps each effect's alive list, and the
+/// update pass, which writes the new one: stopping there leaves every effect
+/// to read a list nobody wrote.
 #[test]
-fn trails_keep_every_slot_while_the_prefix_sum_pipeline_compiles() {
+fn trails_keep_every_slot_while_the_prefix_sum_pipeline_is_not_ready() {
     check(Setup {
         compiling: Some(Compiling {
             pipeline: SharedPipeline::PrefixSum,
             frames: 30,
+            seen_by_ready_state: false,
         }),
         ..TRAILS
     });
@@ -514,7 +578,9 @@ fn a_trail_after_retired_emitters_holds_steady() {
 /// A parent at full capacity gets a trail point for every particle each
 /// frame: its child's spawn event slice is sized from the parent's capacity,
 /// so none of the events is dropped. The parent holds more particles than the
-/// fixed slice of 16384 events the child had before.
+/// fixed slice of 16384 events the child had before. The parent's burst
+/// waits for the prefix sum's pipeline, still compiling for its first frames,
+/// and is not spent on a frame that simulates nothing.
 #[test]
 fn a_full_parent_gets_a_trail_point_for_every_particle() {
     const PARENTS: u32 = 20_000;
@@ -560,6 +626,15 @@ fn a_full_parent_gets_a_trail_point_for_every_particle() {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
         frame_secs,
     )));
+    app.sub_app_mut(RenderApp)
+        .world_mut()
+        .resource_mut::<HiddenPipeline>()
+        .compiling = Some(Compiling {
+        pipeline: SharedPipeline::PrefixSum,
+        frames: 30,
+        seen_by_ready_state: true,
+    });
+    settle(&mut app);
     for _ in 0..60 * 3 {
         app.update();
     }
