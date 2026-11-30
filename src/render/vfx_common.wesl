@@ -51,9 +51,18 @@ struct Spawner {
     /// This is ignored if the effect has no parent.
     parent_slab_offset: u32,
 
-    /// Seconds this effect advances this frame. Keep this field here separate from
-    /// auto-padding below, so that the WGSL and Rust struct definitions match.
+    /// Seconds this effect advances this frame.
     delta_time: f32,
+    /// The effect's seed as compiled, which never moves: the init pass seeds a
+    /// particle from it and the particle's spawn number.
+    base_seed: u32,
+
+    // Keep these fields here separate from auto-padding below, so that the
+    // WGSL and Rust struct definitions match: the transforms align the struct
+    // to 16 bytes.
+    unused0: u32,
+    unused1: u32,
+    unused2: u32,
 
     {{SPAWNER_PADDING}}
 }

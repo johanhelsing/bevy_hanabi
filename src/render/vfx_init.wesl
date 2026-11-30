@@ -160,8 +160,12 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
     // store it in a variable, because the INIT_CODE might access it.
     let particle_counter = atomicAdd(&(*effect_metadata).particle_counter, 1u);
 
-    // Initialize the PRNG seed
-    seed = pcg_hash(particle_index ^ (*spawner).seed);
+    // Seed the particle from its spawn number and the effect's seed as
+    // compiled, not the slot it landed in nor the seed that moves each frame:
+    // slots are reused in whatever order particles died, and frames pass on
+    // the wall clock, so either would draw differently each run, while the
+    // Nth particle of an effect draws the same each run.
+    seed = pcg_hash(particle_counter ^ (*spawner).base_seed);
     effect_delta_time = (*spawner).delta_time;
 
     // Spawner transform

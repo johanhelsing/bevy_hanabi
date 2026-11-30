@@ -445,6 +445,13 @@ pub(crate) struct GpuSpawnerParams {
     ///
     /// [`EffectClock`]: crate::EffectClock
     delta_time: f32,
+    /// The effect's seed as compiled, which never moves: the init pass seeds a
+    /// particle from it and the particle's spawn number.
+    base_seed: u32,
+    // For Pod: the transforms align the struct to 16 bytes.
+    _padding0: u32,
+    _padding1: u32,
+    _padding2: u32,
 }
 
 impl GpuSpawnerParams {
@@ -458,6 +465,7 @@ impl GpuSpawnerParams {
         effect_metadata_buffer_table_id: BufferTableId,
         maybe_cached_draw_indirect_args: Option<&CachedDrawIndirectArgs>,
         delta_time: f32,
+        base_seed: u32,
     ) -> Self {
         let transform = global_transform.to_matrix().into();
         let inverse_transform = Mat4::from(
@@ -478,6 +486,7 @@ impl GpuSpawnerParams {
             slab_offset,
             parent_slab_offset: parent_slab_offset.unwrap_or(u32::MAX),
             delta_time,
+            base_seed,
             ..default()
         }
     }
@@ -2376,6 +2385,8 @@ pub(crate) struct ExtractedSpawner {
     pub spawn_count: u32,
     /// PRNG seed.
     pub prng_seed: u32,
+    /// The effect's seed as compiled, which never moves.
+    pub base_seed: u32,
     /// Global transform of the effect origin.
     pub transform: GlobalTransform,
     /// Is the effect visible this frame?
@@ -2838,6 +2849,7 @@ pub(crate) fn extract_effects(
         let new_spawner = ExtractedSpawner {
             spawn_count: effect_spawner.spawn_count,
             prng_seed: compiled_effect.prng_seed,
+            base_seed: compiled_effect.base_seed,
             transform: *transform,
             is_visible,
             delta_time: effect_spawner.delta_secs(),
@@ -4671,6 +4683,7 @@ pub(crate) fn prepare_batch_inputs(
             cached_effect_metadata.table_id,
             maybe_cached_draw_indirect_args,
             extracted_spawner.delta_time,
+            extracted_spawner.base_seed,
         );
 
         trace!("Updating cached effect at entity {render_entity:?}...");

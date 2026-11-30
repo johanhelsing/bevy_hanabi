@@ -1772,8 +1772,12 @@ pub struct CompiledParticleEffect {
     /// The most spawn events one particle emits to each child effect in one
     /// frame, from [`EffectAsset::spawn_events_per_particle()`].
     spawn_events_per_particle: Vec<Option<u32>>,
-    /// PRNG seed.
+    /// PRNG seed. Moves on each frame, for the randomness of the update pass.
     prng_seed: u32,
+    /// The effect's seed as compiled, which never moves: a particle is born
+    /// from it and its spawn number, so the Nth particle of an effect draws
+    /// the same each run however many frames went by first.
+    base_seed: u32,
     /// Ready state reported by the render world.
     is_ready: bool,
 }
@@ -1793,6 +1797,7 @@ impl Default for CompiledParticleEffect {
             parent_particle_layout: None,
             spawn_events_per_particle: vec![],
             prng_seed: 0,
+            base_seed: 0,
             is_ready: false,
         }
     }
@@ -1855,6 +1860,7 @@ impl CompiledParticleEffect {
         self.asset = instance.handle.clone();
         self.simulation_condition = asset.simulation_condition;
         self.prng_seed = instance.prng_seed.unwrap_or(asset.prng_seed);
+        self.base_seed = self.prng_seed;
 
         // Check if the instance changed. If so, rebuild some data from this
         // compiled effect based on the new data of the effect instance.
